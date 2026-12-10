@@ -1,0 +1,76 @@
+# Yerel/test kurulumu: Postgres 16 + Redis 7 + MinIO (Object Lock = WORM) + uygulama + worker.
+# Kullanım: bkz. docs/DEPLOY.md. Üretimde: TLS (reverse proxy), yedekleme, gizli anahtarlar için secret yöneticisi.
+x-app-env: &app-env
+  DATABASE_URL: postgresql://erp:${POSTGRES_PASSWORD}@db:5432/erp
+  REDIS_URL: redis://redis:6379
+  S3_ENDPOINT: http://minio:9000
+  S3_REGION: eu-central-1
+  S3_BUCKET_INVOICES: erp-invoices
+  S3_BUCKET_LABELS: erp-labels
+  S3_ACCESS_KEY: ${MINIO_ROOT_USER}
+  S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+  ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY gerekli (openssl rand -base64 32)}
+  APP_URL: ${APP_URL:-http://localhost:3000}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+
+services:
+  db:
+    image: postgres:16
+    environment: { POSTGRES_USER: erp, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}", POSTGRES_DB: erp }
+    volumes: [dbdata:/var/lib/postgresql/data]
+    ports: ["127.0.0.1:5432:5432"]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U erp"], interval: 5s, retries: 20 }
+
+  redis:
+    image: redis:7
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 5s, retries: 20 }
+
+  minio:
+    image: minio/minio
+    command: server /data --console-address ":9001"
+    environment: { MINIO_ROOT_USER: "${MINIO_ROOT_USER}", MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD}" }
+    volumes: [s3data:/data]
+    ports: ["127.0.0.1:9000:9000", "127.0.0.1:9001:9001"]
+    healthcheck: { test: ["CMD", "mc", "ready", "local"], interval: 5s, retries: 20 }
+
+  # Tek seferlik: bucket'lar. Fatura bucket'ı Object Lock (COMPLIANCE) — nesneler süre dolana kadar silinemez/değiştirilemez.
+  # UYARI: test için 1 gün; üretimde GoBD gereği 10 yıl (3650d) olmalı. Object Lock yalnızca bucket OLUŞTURULURKEN açılabilir.
+  minio-init:
+    image: minio/mc
+    depends_on: { minio: { condition: service_healthy } }
+    environment: { MINIO_ROOT_USER: "${MINIO_ROOT_USER}", MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD}" }
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 $$MINIO_ROOT_USER $$MINIO_ROOT_PASSWORD &&
+      (mc mb --with-lock local/erp-invoices || true) &&
+      mc retention set --default COMPLIANCE 1d local/erp-invoices &&
+      (mc mb local/erp-labels || true) && echo bucket-ok"
+    restart: "no"
+
+  # Tek seferlik: şema + GoBD trigger'ları. İlk kurulumda `db push` (migration klasörü yok); bkz. docs/DEPLOY.md
+  migrate:
+    build: .
+    command: sh -c "npx prisma db push --skip-generate && psql \"$$DATABASE_URL\" -v ON_ERROR_STOP=1 -f prisma/sql/immutability.sql"
+    environment: *app-env
+    depends_on: { db: { condition: service_healthy } }
+    restart: "no"
+
+  app:
+    build: .
+    environment: *app-env
+    ports: ["3000:3000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      minio-init: { condition: service_completed_successfully }
+
+  worker:
+    build: .
+    command: npm run worker
+    environment: *app-env
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      minio-init: { condition: service_completed_successfully }
+
+volumes: { dbdata: {}, s3data: {} }
