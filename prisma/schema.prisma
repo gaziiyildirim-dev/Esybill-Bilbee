@@ -1,0 +1,1199 @@
+// Multi-tenant ERP şeması. Para: cent (Int/BigInt). KDV: basis point.
+// Değiştirilemez tablolar: Invoice, InvoiceLine, LedgerEntry, AuditLog (bkz. prisma/sql/immutability.sql)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ───────────── Enum'lar ─────────────
+
+enum Role {
+  OWNER
+  ADMIN
+  MEMBER
+  ACCOUNTANT_READONLY // Steuerberater
+  CUSTOM // özel rol: yetkiler CustomRole.permissions'tan; tanımsızsa HİÇBİR yetki (fail-closed)
+}
+
+enum ChannelType {
+  SHOPIFY
+  AMAZON
+  WOOCOMMERCE
+  EBAY
+  SHOPWARE
+  MANUAL
+}
+
+enum OrderStatus {
+  NEW
+  CONFIRMED
+  PACKED
+  SHIPPED
+  DELIVERED
+  CANCELLED
+  RETURNED
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  PARTIAL
+  REFUNDED
+}
+
+enum InvoiceStatus {
+  DRAFT
+  ISSUED
+}
+
+enum InvoiceKind {
+  INVOICE
+  CREDIT_NOTE // Stornorechnung / Gutschrift
+}
+
+enum EInvoiceFormat {
+  NONE
+  ZUGFERD
+  XRECHNUNG
+}
+
+enum TaxScheme {
+  STANDARD
+  REDUCED
+  OSS
+  REVERSE_CHARGE
+  EXPORT_ZERO
+  EXEMPT
+}
+
+enum CarrierType {
+  DHL
+  DPD
+  HERMES
+  GLS
+  DP
+  OTHER
+}
+
+enum ShipmentStatus {
+  CREATED
+  LABEL_PRINTED
+  IN_TRANSIT
+  DELIVERED
+  FAILED
+}
+
+enum StockMovementType {
+  RESERVE
+  RELEASE
+  SHIP
+  RECEIVE
+  ADJUST
+  RETURN
+}
+
+enum AgentActionStatus {
+  PENDING
+  APPROVED
+  EXECUTED
+  REJECTED
+  FAILED
+  EXPIRED
+}
+
+enum DocType {
+  QUOTE
+  PROFORMA
+  ORDER_CONFIRMATION
+  DELIVERY_NOTE
+}
+
+enum InboundDocStatus {
+  RECEIVED
+  PARSED
+  NEEDS_REVIEW
+  APPROVED
+  REJECTED
+}
+
+enum SubscriptionPlan {
+  FREE
+  STARTER
+  PRO
+  SCALE
+}
+
+enum RuleStatus {
+  DRAFT // AI üretti, onay bekliyor
+  ACTIVE
+  PAUSED
+}
+
+// ───────────── Çekirdek: Tenant & Auth ─────────────
+
+model Tenant {
+  id            String           @id @default(cuid())
+  name          String
+  legalName     String?
+  vatId         String? // USt-IdNr
+  taxNumber     String? // Steuernummer
+  country       String           @default("DE")
+  address       Json?
+  currency      String           @default("EUR")
+  language      String           @default("de") // belge/e-posta varsayılan dili
+  fourEyesCents Int? // bu tutar ve üzeri ajan işlemleri için ikinci onaylayıcı (null = kapalı)
+  requireMfa    Boolean          @default(false) // tüm üyeler için zorunlu iki adımlı doğrulama
+  dunningAuto   Boolean          @default(false) // günlük otomatik hatırlatma
+  dunningFirstAfterDays Int      @default(3)
+  dunningStepDays Int            @default(14)
+  dunningFeesCents Int[]         @default([0, 0, 0]) // 1.-3. kademe ücret
+  pdfAccent     String? // PDF vurgu rengi (#RRGGBB)
+  pdfFooter     String? // PDF alt bilgi metni (serbest, ≤300 karakter)
+  pdfLogo       Bytes? // PNG/JPEG ≤ 200 KB
+  baseRateBp    Int? // Bundesbank Basiszinssatz (bp) — gecikme faizi için; boşsa faiz hesaplanmaz
+  chartOfAccounts String         @default("SKR03") // SKR03 | SKR04
+  smallBusiness Boolean          @default(false) // §19 UStG Kleinunternehmer
+  ossEnabled    Boolean          @default(false)
+  plan          SubscriptionPlan @default(FREE)
+  iban          String?
+  bic           String?
+  contactName   String? // XRechnung BR-DE-2 zorunlu
+  contactPhone  String?
+  contactEmail  String?
+  paymentTermsDays Int           @default(14)
+  datevConsultantNo Int?
+  datevClientNo Int?
+  fiscalYearStartMonth Int       @default(1)
+  accountOverrides Json? // hesap eşlemesi (örn. {"OSS":"8338"}) — Steuerberater ile belirlenir
+  stripeCustomerId String?       @unique
+  stripeSubscriptionId String?   @unique
+  planStatus    String           @default("active") // active | past_due | canceled
+  currentPeriodEnd DateTime?
+  createdAt     DateTime         @default(now())
+
+  agentActions  AgentAction[]
+  agentPolicies AgentPolicy[]
+  incidents Incident[]
+  customRoles CustomRole[]
+  recurringInvoices RecurringInvoice[]
+  apiKeys ApiKey[]
+  webhookEndpoints WebhookEndpoint[]
+  priceGroups PriceGroup[]
+  suppliers Supplier[]
+  purchaseOrders PurchaseOrder[]
+  agentMemories AgentMemory[]
+  memberships   Membership[]
+  invitations   Invitation[]
+  channels      Channel[]
+  customers     Customer[]
+  products      Product[]
+  orders        Order[]
+  invoices      Invoice[]
+  numberSeries  NumberSeries[]
+  carriers      CarrierAccount[]
+  shipments     Shipment[]
+  inboundDocs   InboundDocument[]
+  settlements   Settlement[]
+  rules         AutomationRule[]
+  auditLogs     AuditLog[]
+  ledger        LedgerEntry[]
+  webhookEvents WebhookEvent[]
+  warehouses    Warehouse[]
+  emailLogs     EmailLog[]
+  businessDocs  BusinessDocument[]
+  returns       Return[]
+  payments      Payment[]
+  bundleComponents BundleComponent[]
+  dunnings      Dunning[]
+  docSeries     DocNumberSeries[]
+}
+
+model User {
+  id          String       @id @default(cuid())
+  email       String       @unique
+  name        String?
+  authId      String?      @unique
+  createdAt   DateTime     @default(now())
+  passwordHash   String? // scrypt$N$r$p$salt$hash
+  emailVerifiedAt DateTime? // Davet/şifre sıfırlama bağlantısıyla kanıtlanır
+  totpSecretEnc  Bytes? // AES-256-GCM
+  totpEnabled    Boolean   @default(false)
+  totpLastStep   Int? // tekrar kullanım (replay) koruması
+  recoveryHashes Json? // sha256 hash dizisi, tek kullanımlık
+  failedLogins   Int       @default(0)
+  lockedUntil    DateTime?
+  passwordChangedAt DateTime?
+  memberships Membership[]
+  sessions    Session[]
+  passwordResets PasswordReset[]
+}
+
+/// Sunucu tarafı oturum; çerezde ham token, DB'de sha256. MFA tamamlanmadan (mfaOk=false) kullanılamaz.
+model Session {
+  id         String   @id @default(cuid())
+  userId     String
+  tenantId   String? // etkin firma
+  tokenHash  String   @unique
+  mfaOk      Boolean  @default(false)
+  createdAt  DateTime @default(now())
+  lastSeenAt DateTime @default(now())
+  expiresAt  DateTime
+  ip         String?
+  userAgent  String?
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model PasswordReset {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model Membership {
+  id        String @id @default(cuid())
+  tenantId  String
+  userId    String
+  role      Role   @default(MEMBER)
+  customRoleId String?
+  warehouseIds String[] // boş = tüm depolar; doluysa stok yazma işlemleri yalnızca bu depolarda
+  tenant    Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  user      User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  customRole CustomRole? @relation(fields: [customRoleId], references: [id], onDelete: Restrict)
+
+  @@unique([tenantId, userId])
+  @@index([userId])
+}
+
+model CustomRole {
+  id          String   @id @default(cuid())
+  tenantId    String
+  name        String
+  permissions String[]
+  createdAt   DateTime @default(now())
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  members     Membership[]
+
+  @@unique([tenantId, name])
+}
+
+enum RecurInterval {
+  MONTHLY
+  QUARTERLY
+  YEARLY
+}
+
+/// Tekrarlayan fatura şablonu (Abo): vadesi gelince elle-sipariş + fatura üretir (GoBD: normal fatura akışı).
+model RecurringInvoice {
+  id          String        @id @default(cuid())
+  tenantId    String
+  customerId  String
+  name        String
+  interval    RecurInterval
+  anchorDay   Int // 1-31: dönem günü (ay sonu için kırpılır)
+  nextRunAt   DateTime
+  endsAt      DateTime?
+  active      Boolean       @default(true)
+  autoEmail   Boolean       @default(true)
+  lines       Json // [{name, quantity, unitPriceCents, taxRateBp}]
+  runs        Int           @default(0)
+  failures    Int           @default(0)
+  lastError   String?
+  lastRunAt   DateTime?
+  createdAt   DateTime      @default(now())
+  tenant      Tenant        @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  customer    Customer      @relation(fields: [customerId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, active, nextRunAt])
+}
+
+/// Genel API anahtarı: yalnızca SHA-256 özeti saklanır; düz anahtar oluşturulurken bir kez gösterilir.
+model ApiKey {
+  id          String    @id @default(cuid())
+  tenantId    String
+  name        String
+  prefix      String // gösterim için ilk karakterler (gizli değil)
+  keyHash     String    @unique
+  scopes      String[] // Permission adları (ör. orders:read)
+  createdById String
+  mcp         Boolean   @default(false) // true: yalnızca /api/mcp (dış yapay zekâ); öneriler createdById adına açılır
+  expiresAt   DateTime?
+  revokedAt   DateTime?
+  lastUsedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  tenant      Tenant    @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId])
+}
+
+enum DeliveryStatus {
+  PENDING
+  SUCCESS
+  DEAD
+}
+
+/// Giden webhook uç noktası. Gizli anahtar imza için geri okunabilir olmalı → AES-GCM ile şifreli.
+model WebhookEndpoint {
+  id         String   @id @default(cuid())
+  tenantId   String
+  url        String
+  secretEnc  Bytes
+  events     String[]
+  active     Boolean  @default(true)
+  failures   Int      @default(0) // ardışık başarısız teslimat; eşikte otomatik kapanır
+  createdAt  DateTime @default(now())
+  tenant     Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  deliveries WebhookDelivery[]
+
+  @@index([tenantId])
+}
+
+model WebhookDelivery {
+  id            String         @id @default(cuid())
+  tenantId      String
+  endpointId    String
+  event         String
+  dedupeKey     String
+  payload       Json
+  status        DeliveryStatus @default(PENDING)
+  attempts      Int            @default(0)
+  nextAttemptAt DateTime
+  lastStatus    Int?
+  lastError     String?
+  createdAt     DateTime       @default(now())
+  deliveredAt   DateTime?
+  endpoint      WebhookEndpoint @relation(fields: [endpointId], references: [id], onDelete: Cascade)
+
+  @@unique([endpointId, dedupeKey])
+  @@index([status, nextAttemptAt])
+  @@index([tenantId])
+}
+
+model Invitation {
+  id          String    @id @default(cuid())
+  tenantId    String
+  email       String
+  role        Role      @default(MEMBER)
+  tokenHash   String    @unique // ham token sadece e-postada; DB'de sha256
+  invitedById String
+  expiresAt   DateTime
+  acceptedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  tenant      Tenant    @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, email])
+}
+
+// ───────────── Kanallar & Webhook ─────────────
+
+model Channel {
+  id               String      @id @default(cuid())
+  tenantId         String
+  type             ChannelType
+  name             String
+  externalShopId   String?
+  encryptedCredentials Bytes? // AES-256-GCM
+  active           Boolean     @default(true)
+  lastSyncAt       DateTime?
+  tenant           Tenant      @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  orders           Order[]
+
+  @@unique([tenantId, type, externalShopId])
+  @@index([tenantId])
+}
+
+model WebhookEvent {
+  id         String   @id @default(cuid())
+  tenantId   String?
+  source     String // shopify | amazon | stripe | dhl ...
+  externalId String
+  payload    Json
+  processedAt DateTime?
+  error      String?
+  createdAt  DateTime @default(now())
+  tenant     Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@unique([source, externalId]) // idempotency
+}
+
+// ───────────── Katalog & Stok ─────────────
+
+model Warehouse {
+  id       String  @id @default(cuid())
+  tenantId String
+  name     String
+  isDefault Boolean @default(false)
+  tenant   Tenant  @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  stock    StockLevel[]
+
+  @@index([tenantId])
+}
+
+model Product {
+  id          String   @id @default(cuid())
+  tenantId    String
+  sku         String
+  name        String
+  ean         String?
+  hsCode      String? // gümrük (CN22/CN23)
+  originCountry String?
+  weightGrams Int?
+  minStock    Int      @default(0) // 0 = uyarı yok
+  priceCents  Int      @default(0) // BRÜT liste fiyatı (OrderItem.unitPriceCents ile aynı anlam)
+  costCents   Int? // NET alış/maliyet fiyatı (marj raporu); boşsa en ucuz tedarikçi fiyatı kullanılır
+  taxClass    TaxScheme @default(STANDARD)
+  active      Boolean  @default(true)
+  parentId     String? // varyant ise ana ürün (tek seviye)
+  variantLabel String? // ör. "Rot / L"
+  parent       Product?  @relation("Variants", fields: [parentId], references: [id], onDelete: Restrict)
+  variants     Product[] @relation("Variants")
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  stock       StockLevel[]
+  orderItems  OrderItem[]
+  bundleParts BundleComponent[] @relation("Bundle")
+  partOf      BundleComponent[] @relation("Component")
+  supplierPrices SupplierProduct[]
+  purchaseItems  PurchaseItem[]
+  priceTiers     PriceTier[]
+
+  @@unique([tenantId, sku])
+  @@index([tenantId])
+}
+
+model StockLevel {
+  id          String    @id @default(cuid())
+  tenantId    String
+  productId   String
+  warehouseId String
+  onHand      Int       @default(0)
+  reserved    Int       @default(0) // available = onHand - reserved
+  version     Int       @default(0) // optimistic lock
+  product     Product   @relation(fields: [productId], references: [id], onDelete: Restrict)
+  warehouse   Warehouse @relation(fields: [warehouseId], references: [id], onDelete: Restrict)
+
+  @@unique([productId, warehouseId])
+  @@index([tenantId])
+}
+
+enum CountStatus {
+  OPEN
+  APPLIED
+  CANCELLED
+}
+
+/// Envanter sayımı: başlangıçta beklenen stok anlık görüntülenir; uygulanınca sayılan değer mutlak stok olur (fark ADJUST hareketi).
+model StockCount {
+  id          String      @id @default(cuid())
+  tenantId    String
+  warehouseId String
+  status      CountStatus @default(OPEN)
+  createdById String
+  createdAt   DateTime    @default(now())
+  appliedAt   DateTime?
+  changedLines Int?
+  netUnits    Int?
+  lines       StockCountLine[]
+
+  @@index([tenantId, status])
+}
+
+model StockCountLine {
+  id        String     @id @default(cuid())
+  tenantId  String
+  countId   String
+  productId String
+  expected  Int
+  counted   Int? // null = sayılmadı → dokunulmaz
+  count     StockCount @relation(fields: [countId], references: [id], onDelete: Cascade)
+
+  @@unique([countId, productId])
+}
+
+/// Tenant tanımlı özel sipariş durumu (ör. "Wartet auf Zahlung"); sistem durumundan bağımsız etikettir.
+model CustomStatus {
+  id        String   @id @default(cuid())
+  tenantId  String
+  name      String
+  color     String   @default("gray")
+  createdAt DateTime @default(now())
+  orders    Order[]
+
+  @@unique([tenantId, name])
+}
+
+model StockMovement {
+  id          String            @id @default(cuid())
+  tenantId    String
+  productId   String
+  warehouseId String
+  type        StockMovementType
+  quantity    Int
+  orderId     String?
+  note        String?
+  createdAt   DateTime          @default(now())
+
+  @@index([tenantId, productId])
+}
+
+// ───────────── Müşteri & Sipariş ─────────────
+
+/// Fiyat grubu (ör. "Händler"): liste fiyatından yüzde indirim + ürün bazında sabit/kademeli (adet) fiyatlar.
+model PriceGroup {
+  id         String   @id @default(cuid())
+  tenantId   String
+  name       String
+  discountBp Int      @default(0) // 1000 = %10
+  createdAt  DateTime @default(now())
+  tenant     Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  tiers      PriceTier[]
+  customers  Customer[]
+
+  @@unique([tenantId, name])
+}
+
+model PriceTier {
+  id         String   @id @default(cuid())
+  tenantId   String
+  groupId    String
+  productId  String
+  minQty     Int      @default(1)
+  priceCents Int // BRÜT birim fiyat
+  group      PriceGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  product    Product    @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([groupId, productId, minQty])
+  @@index([tenantId])
+}
+
+model Customer {
+  id        String   @id @default(cuid())
+  tenantId  String
+  name      String
+  email     String?
+  company   String?
+  vatId     String?
+  vatIdVerifiedAt DateTime? // VIES
+  billingAddress  Json
+  shippingAddress Json?
+  leitwegId String? // XRechnung B2G
+  priceGroupId String?
+  priceGroup   PriceGroup? @relation(fields: [priceGroupId], references: [id], onDelete: SetNull)
+  createdAt DateTime @default(now())
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  orders    Order[]
+  invoices  Invoice[]
+  recurring RecurringInvoice[]
+
+  @@index([tenantId])
+}
+
+model Order {
+  id            String        @id @default(cuid())
+  tenantId      String
+  channelId     String?
+  externalId    String? // kanal sipariş no
+  orderNumber   String
+  customerId    String?
+  status        OrderStatus   @default(NEW)
+  paymentStatus PaymentStatus @default(PENDING)
+  currency      String        @default("EUR")
+  shippingCents Int           @default(0)
+  totalCents    Int
+  shippingAddress Json
+  channelFeesCents Int        @default(0) // komisyon (mutabakatla dolar)
+  tags          String[]      @default([])
+  customStatusId String?
+  customStatus  CustomStatus? @relation(fields: [customStatusId], references: [id], onDelete: SetNull)
+  placedAt      DateTime
+  createdAt     DateTime      @default(now())
+  tenant        Tenant        @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  channel       Channel?      @relation(fields: [channelId], references: [id], onDelete: SetNull)
+  customer      Customer?     @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  items         OrderItem[]
+  shipments     Shipment[]
+  invoices      Invoice[]
+
+  @@unique([tenantId, channelId, externalId])
+  @@unique([tenantId, orderNumber])
+  @@index([tenantId, status])
+  @@index([tenantId, placedAt])
+}
+
+model OrderItem {
+  id            String   @id @default(cuid())
+  orderId       String
+  productId     String?
+  sku           String
+  name          String
+  quantity      Int
+  unitPriceCents Int
+  taxRateBp     Int // 1900 = %19
+  order         Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product       Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+
+  @@index([orderId])
+}
+
+// ───────────── Kargo ─────────────
+
+model CarrierAccount {
+  id       String      @id @default(cuid())
+  tenantId String
+  carrier  CarrierType
+  name     String
+  encryptedCredentials Bytes?
+  active   Boolean     @default(true)
+  tenant   Tenant      @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  shipments Shipment[]
+
+  @@index([tenantId])
+}
+
+model Shipment {
+  id             String         @id @default(cuid())
+  tenantId       String
+  orderId        String
+  carrierAccountId String
+  status         ShipmentStatus @default(CREATED)
+  trackingNumber String?
+  labelStorageKey String? // S3 anahtarı
+  customsDocKey  String? // CN22/CN23
+  weightGrams    Int?
+  costCents      Int? // kargo maliyeti → kâr hesabı
+  createdAt      DateTime       @default(now())
+  tenant         Tenant         @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  order          Order          @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  carrierAccount CarrierAccount @relation(fields: [carrierAccountId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, orderId])
+}
+
+// ───────────── Vergi ─────────────
+
+model TaxRule {
+  id          String    @id @default(cuid())
+  country     String // teslimat ülkesi ISO
+  scheme      TaxScheme
+  rateBp      Int
+  validFrom   DateTime
+  validTo     DateTime?
+  description String?
+
+  @@index([country, scheme, validFrom])
+}
+
+// ───────────── Fatura (DEĞİŞTİRİLEMEZ) ─────────────
+
+model NumberSeries {
+  id       String      @id @default(cuid())
+  tenantId String
+  kind     InvoiceKind
+  prefix   String      @default("RE-")
+  year     Int
+  nextNumber Int       @default(1) // yalnızca transaction içinde, FOR UPDATE ile artırılır
+  tenant   Tenant      @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@unique([tenantId, kind, year])
+}
+
+model Invoice {
+  id            String         @id @default(cuid())
+  tenantId      String
+  orderId       String?
+  customerId    String?
+  kind          InvoiceKind    @default(INVOICE)
+  status        InvoiceStatus  @default(DRAFT)
+  number        String? // ISSUED olunca atanır, kesintisiz
+  correctsInvoiceId String? // CREDIT_NOTE → orijinal
+  issueDate     DateTime?
+  deliveryDate  DateTime?
+  currency      String         @default("EUR")
+  taxScheme     TaxScheme      @default(STANDARD)
+  netCents      Int
+  taxCents      Int
+  grossCents    Int
+  sellerSnapshot Json // kesim anındaki satıcı bilgisi
+  buyerSnapshot  Json // kesim anındaki alıcı bilgisi
+  eInvoiceFormat EInvoiceFormat @default(NONE)
+  pdfStorageKey  String? // S3 Object Lock
+  xmlStorageKey  String?
+  contentSha256  String? // PDF/XML hash
+  dueDate        DateTime?
+  buyerReference String? // XRechnung BT-10 (Leitweg-ID veya sipariş no)
+  paidCents      Int            @default(0) // kanalda ön ödeme
+  isAdvance      Boolean        @default(false) // Anzahlungsrechnung (avans faturası); Schlussrechnung bunu düşer
+  reason         String? // Storno nedeni
+  createdAt     DateTime       @default(now())
+
+  tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  order         Order?         @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  customer      Customer?      @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  correctsInvoice Invoice?     @relation("Storno", fields: [correctsInvoiceId], references: [id], onDelete: Restrict)
+  corrections   Invoice[]      @relation("Storno")
+  lines         InvoiceLine[]
+
+  @@unique([tenantId, kind, number])
+  @@index([tenantId, issueDate])
+}
+
+model InvoiceLine {
+  id             String  @id @default(cuid())
+  invoiceId      String
+  position       Int
+  sku            String?
+  description    String
+  quantity       Int
+  unitNetCents   Int
+  taxRateBp      Int
+  netCents       Int
+  taxCents       Int
+  invoice        Invoice @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+
+  @@unique([invoiceId, position])
+}
+
+// ───────────── Defter & Denetim (DEĞİŞTİRİLEMEZ) ─────────────
+
+model LedgerEntry {
+  id          String   @id @default(cuid())
+  tenantId    String
+  bookingDate DateTime
+  account     String // SKR hesap no
+  counterAccount String
+  amountCents BigInt // pozitif; yön debitCredit ile
+  debitCredit String // "S" | "H"
+  taxKey      String?
+  text        String
+  documentRef String? // fatura no / gelen belge
+  invoiceId   String?
+  inboundDocId String?
+  reversesEntryId String? // ters kayıt
+  createdAt   DateTime @default(now())
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, bookingDate])
+}
+
+model AuditLog {
+  id        BigInt   @id @default(autoincrement())
+  tenantId  String
+  actorId   String?
+  action    String // invoice.issued, invoice.storno, rule.activated ...
+  entity    String
+  entityId  String
+  payload   Json
+  prevHash  String
+  hash      String // sha256(prevHash + canonical(payload))
+  createdAt DateTime @default(now())
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, id])
+  @@index([entity, entityId])
+}
+
+// ───────────── Gelen Belgeler & Mutabakat ─────────────
+
+model InboundDocument {
+  id           String           @id @default(cuid())
+  tenantId     String
+  source       String // email | upload
+  storageKey   String
+  sha256       String
+  status       InboundDocStatus @default(RECEIVED)
+  supplierName String?
+  supplierVatId String?
+  docNumber    String?
+  docDate      DateTime?
+  netCents     Int?
+  taxCents     Int?
+  grossCents   Int?
+  currency     String?
+  aiExtraction Json? // ham AI çıktısı + güven skoru
+  confidence   Float?
+  suggestedAccount String?
+  approvedById String?
+  createdAt    DateTime         @default(now())
+  tenant       Tenant           @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@unique([tenantId, sha256]) // mükerrer yüklemeyi engelle
+  @@index([tenantId, status])
+}
+
+model Settlement {
+  id          String   @id @default(cuid())
+  tenantId    String
+  channelType ChannelType
+  externalId  String
+  periodStart DateTime
+  periodEnd   DateTime
+  payoutCents BigInt
+  currency    String   @default("EUR")
+  rawStorageKey String?
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  lines       SettlementLine[]
+
+  @@unique([tenantId, channelType, externalId])
+}
+
+model SettlementLine {
+  id           String   @id @default(cuid())
+  settlementId String
+  orderExternalId String?
+  type         String // sale | fee | refund | shipping | adjustment
+  amountCents  Int
+  matchedOrderId String?
+  settlement   Settlement @relation(fields: [settlementId], references: [id], onDelete: Cascade)
+
+  @@index([settlementId])
+  @@index([matchedOrderId])
+}
+
+// ───────────── AI Kural Motoru ─────────────
+
+model AutomationRule {
+  id          String     @id @default(cuid())
+  tenantId    String
+  name        String
+  sourceText  String // kullanıcının doğal dil cümlesi
+  definition  Json // Zod ile doğrulanmış { trigger, conditions[], actions[] }
+  status      RuleStatus @default(DRAFT)
+  approvedById String?
+  createdAt   DateTime   @default(now())
+  tenant      Tenant     @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  runs        RuleRun[]
+
+  @@index([tenantId, status])
+}
+
+model RuleRun {
+  id        String   @id @default(cuid())
+  ruleId    String
+  orderId   String?
+  success   Boolean
+  detail    Json?
+  createdAt DateTime @default(now())
+  rule      AutomationRule @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+
+  @@index([ruleId])
+}
+
+/// Gönderilen e-postaların kaydı (silinebilir değil; içerik tutulmaz, yalnız meta).
+model EmailLog {
+  id        String   @id @default(cuid())
+  tenantId  String
+  template  String
+  toAddress String
+  subject   String
+  entity    String? // "Invoice" | "Order" ...
+  entityId  String?
+  messageId String?
+  status    String // SENT | FAILED
+  error     String?
+  createdAt DateTime @default(now())
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, entity, entityId])
+}
+
+/// Teklif / Sipariş onayı / İrsaliye. Vergi belgesi (fatura) DEĞİLDİR; GoBD fatura zincirinden bağımsızdır.
+model BusinessDocument {
+  id          String   @id @default(cuid())
+  tenantId    String
+  type        DocType
+  number      String
+  orderId     String?
+  customerId  String?
+  issueDate   DateTime
+  validUntil  DateTime? // teklif geçerlilik
+  status      String   @default("OPEN") // OPEN | SENT | ACCEPTED | DECLINED | EXPIRED
+  netCents    Int
+  taxCents    Int
+  grossCents  Int
+  lines       Json
+  buyerSnapshot  Json
+  sellerSnapshot Json
+  pdfStorageKey  String?
+  createdAt   DateTime @default(now())
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@unique([tenantId, type, number])
+  @@index([tenantId, orderId])
+}
+
+model DocNumberSeries {
+  id         String  @id @default(cuid())
+  tenantId   String
+  type       DocType
+  prefix     String
+  year       Int
+  nextNumber Int     @default(1)
+  tenant     Tenant  @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@unique([tenantId, type, year])
+}
+
+/// İade kaydı: depoya geri alma (restock) ve isteğe bağlı kısmi alacak dekontu.
+model Return {
+  id           String   @id @default(cuid())
+  tenantId     String
+  orderId      String
+  reason       String
+  restock      Boolean  @default(true)
+  items        Json // [{orderItemId, sku, quantity}]
+  creditNoteId String?
+  createdBy    String?
+  createdAt    DateTime @default(now())
+  tenant       Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, orderId])
+}
+
+/// Eingehende Zahlung (Bank/PayPal). Rechnung selbst bleibt unveränderlich; offener Betrag = brutto − paidCents − Σ Payment − Σ Gutschriften.
+model Payment {
+  id          String   @id @default(cuid())
+  tenantId    String
+  invoiceId   String?
+  amountCents Int
+  bookedAt    DateTime
+  source      String // BANK_CSV | CAMT | MANUAL | STRIPE ...
+  payerName   String?
+  reference   String? // Verwendungszweck
+  fingerprint String // tekrar içe aktarmayı önler (hash)
+  matchStatus String   @default("UNMATCHED") // MATCHED | UNMATCHED | IGNORED
+  createdAt   DateTime @default(now())
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@unique([tenantId, fingerprint])
+  @@index([tenantId, invoiceId])
+}
+
+model Dunning {
+  id        String   @id @default(cuid())
+  tenantId  String
+  invoiceId String
+  level     Int // 1..3
+  feeCents  Int      @default(0)
+  interestCents Int  @default(0)
+  sentAt    DateTime @default(now())
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@unique([tenantId, invoiceId, level])
+}
+
+/// Set/Stückliste: Bundle-Produkt besteht aus Komponenten-Produkten (einstufig). Lager wird NUR auf Komponenten geführt.
+model BundleComponent {
+  id          String   @id @default(cuid())
+  tenantId    String
+  bundleId    String
+  componentId String
+  quantity    Int
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  bundle      Product  @relation("Bundle", fields: [bundleId], references: [id], onDelete: Cascade)
+  component   Product  @relation("Component", fields: [componentId], references: [id], onDelete: Restrict)
+
+  @@unique([bundleId, componentId])
+  @@index([tenantId])
+}
+
+/// Yapay zeka ajanının ÖNERDİĞİ yazma işlemleri: kullanıcı onaylamadan hiçbir şey çalışmaz. Onay/red ve sonuç kalıcı iz bırakır.
+enum PolicyMode {
+  SHADOW // öneri üretir, kullanıcı onaylar (güven kazanma aşaması)
+  AUTO // önceden onaylı: sınırlar içinde kendi çalışır
+  PAUSED
+}
+
+model AgentAction {
+  id        String            @id @default(cuid())
+  tenantId  String
+  userId    String
+  tool      String
+  args      Json
+  preview   Json // [{label, value}] — kullanıcıya gösterilen özet
+  risk      String            @default("normal") // normal | high
+  status    AgentActionStatus @default(PENDING)
+  result    Json?
+  error     String?
+  via       String? // click | voice | autopilot
+  policyId  String? // gölge modda politikadan doğan öneri
+  amountCents     Int? // tutar taşıyan araçlar (fatura, satın alma) için
+  needsSecond     Boolean   @default(false) // dört göz: iki FARKLI kişinin onayı gerekir
+  firstApproverId String?
+  firstApprovedAt DateTime?
+  createdAt DateTime          @default(now())
+  decidedAt DateTime?
+  expiresAt DateTime
+  tenant    Tenant            @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, userId, status])
+}
+
+/// Önceden onaylı kalıcı izin (Autopilot). Her zaman GÖLGE modda başlar; AUTO'ya yalnızca yönetici butonla, yeterli onay geçmişiyle terfi eder.
+model AgentPolicy {
+  id            String         @id @default(cuid())
+  tenantId      String
+  createdById   String
+  name          String
+  tool          String
+  args          Json           @default("{}") // sabit araç parametreleri (etiket adı, belge türü)
+  conditions    Json           @default("[]") // PolicyConditions
+  mode          PolicyMode     @default(SHADOW)
+  maxPerDay     Int            @default(20)
+  expiresAt     DateTime
+  approvals     Int            @default(0) // gölge modda kullanıcı onay sayısı
+  executedTotal Int            @default(0)
+  pausedReason  String?
+  lastRunAt     DateTime?
+  createdAt     DateTime       @default(now())
+  tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  runs          AgentPolicyRun[]
+
+  @@index([tenantId, mode])
+}
+
+model AgentPolicyRun {
+  id        String      @id @default(cuid())
+  tenantId  String
+  policyId  String
+  entityKey String // order:<id> | day:<YYYY-MM-DD>
+  status    String // PROPOSED | EXECUTED | FAILED | SKIPPED
+  error     String?
+  actionId  String?
+  createdAt DateTime    @default(now())
+  policy    AgentPolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
+
+  @@unique([policyId, entityKey])
+  @@index([tenantId, createdAt])
+}
+
+/// Kullanıcının açıkça "hatırla" dediği notlar (+ reddedilen otomasyon önerileri). İstemde VERİ olarak kullanılır; güvenlik kurallarını değiştiremez.
+model AgentMemory {
+  id        String   @id @default(cuid())
+  tenantId  String
+  userId    String
+  kind      String   @default("NOTE") // NOTE | DISMISSED
+  text      String
+  createdAt DateTime @default(now())
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, userId, kind])
+}
+
+// ───────────── Sorun çözme (Incident) ─────────────
+enum IncidentStatus {
+  OPEN        // otomatik yeniden deneme planlı
+  RESOLVED    // doğrulanmış (başarılı çalışma görüldü)
+  NEEDS_HUMAN // otomatik düzeltme güvenli değil / tükendi
+  IGNORED     // kullanıcı bilerek kapattı
+}
+
+/// Bir varlık (kanal, webhook olayı…) için tek açık sorun kaydı; tekrar ederse yeniden açılır (geçmiş: timesResolved).
+model Incident {
+  id            String         @id @default(cuid())
+  tenantId      String
+  kind          String // CHANNEL_SYNC | WEBHOOK
+  entityId      String
+  fingerprint   String // kind:entityId
+  category      String // NETWORK | RATE_LIMIT | AUTH | DATA | UNKNOWN
+  status        IncidentStatus @default(OPEN)
+  message       String // temizlenmiş (gizli bilgi yok), ≤300
+  occurrences   Int            @default(1)
+  attempts      Int            @default(0)
+  nextRetryAt   DateTime?
+  timesResolved Int            @default(0)
+  resolution    String? // retry_ok | recovered | ignored
+  firstSeenAt   DateTime       @default(now())
+  lastSeenAt    DateTime       @default(now())
+  resolvedAt    DateTime?
+  tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@unique([tenantId, fingerprint])
+  @@index([tenantId, status])
+}
+
+// ───────────── Einkauf / Tedarik ─────────────
+enum PurchaseStatus {
+  DRAFT
+  ORDERED
+  PARTIAL
+  RECEIVED
+  CANCELLED
+}
+
+model Supplier {
+  id            String   @id @default(cuid())
+  tenantId      String
+  name          String
+  email         String?
+  phone         String?
+  vatId         String?
+  leadTimeDays  Int      @default(7)
+  notes         String?
+  active        Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  tenant        Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  products      SupplierProduct[]
+  orders        PurchaseOrder[]
+
+  @@index([tenantId])
+}
+
+/// Tedarikçi fiyat listesi satırı (net birim fiyat, asgari sipariş miktarı).
+model SupplierProduct {
+  id           String   @id @default(cuid())
+  tenantId     String
+  supplierId   String
+  productId    String
+  supplierSku  String?
+  priceCents   Int
+  minOrderQty  Int      @default(1)
+  leadTimeDays Int? // boşsa tedarikçinin varsayılanı
+  supplier     Supplier @relation(fields: [supplierId], references: [id], onDelete: Cascade)
+  product      Product  @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@unique([supplierId, productId])
+  @@index([tenantId])
+}
+
+model PurchaseOrder {
+  id          String         @id @default(cuid())
+  tenantId    String
+  number      String
+  supplierId  String
+  status      PurchaseStatus @default(DRAFT)
+  note        String?
+  createdById String?
+  createdAt   DateTime       @default(now())
+  orderedAt   DateTime?
+  tenant      Tenant         @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  supplier    Supplier       @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  items       PurchaseItem[]
+
+  @@unique([tenantId, number])
+  @@index([tenantId, status])
+}
+
+model PurchaseItem {
+  id          String        @id @default(cuid())
+  tenantId    String
+  poId        String
+  productId   String
+  quantity    Int
+  receivedQty Int           @default(0)
+  unitCents   Int
+  po          PurchaseOrder @relation(fields: [poId], references: [id], onDelete: Cascade)
+  product     Product       @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, productId])
+}
