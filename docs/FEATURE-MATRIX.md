@@ -203,3 +203,28 @@ easybill: easybill.de/en (features, pricing, e-invoice-validator, automated-paym
 - Fiyat grupları (yüzde indirim + adet kademeli/sabit fiyat), elle sipariş girişi (fiyat sunucuda hesaplanır), ürün maliyeti ve marj/katkı payı raporu (/pricing, /orders/new, /margin; ajan aracı margin_summary). Fiyatlar BRÜT; elle siparişte KDV oranı ürün vergi sınıfından (OSS/yurtdışı oranı yok). Canlı doğrulanmadı.
 - Envanter sayımı (/inventory): depo başına tek açık sayım, beklenen stok anlık görüntüsü, yalnızca sayılan satırlar uygulanır (mutlak stok, ADJUST hareketi, denetim kaydı, kanal stok güncellemesi), drift uyarısı; depo kapsamı uygulanır. Özel sipariş durumları (Ayarlar → tanımla, sipariş detayında ata, listede filtrele). Canlı doğrulanmadı.
 - Proformarechnung (nicht-steuerliches Dokument, Nummernkreis PF-). Anzahlungsrechnung (Avans faturası): echte Rechnung aus dem Rechnungskreis, Anteil oder Bruttobetrag, bei Mischsätzen je Steuersatz eine Zeile, Summe der Anzahlungen ≤ Bestellwert (unter Serienlock geprüft); Schlussrechnung zieht Anzahlungen (Netto+USt je Satz) als Negativzeilen ab, verweist auf die Anzahlungsrechnungen (PDF + CII-XML BG-3, TypeCode 386 für Anzahlung). Stornierte Anzahlungen werden nicht abgezogen; teilgutgeschriebene blockieren (manuell lösen). Buchung vereinfacht über Erlöskonten (kein „Erhaltene Anzahlungen“-Konto) – mit Steuerberatung abstimmen. XML nicht gegen KoSIT validiert; Autopilot/Agent stellen für Bestellungen mit Anzahlung keine Schlussrechnung automatisch aus.
+
+## Çok para birimli belgeler (USD/GBP/CHF…)
+- Fatura/iade/storno sipariş para biriminde kesilir; kur belge tarihinde sabitlenir (`Invoice.fxRate`, `rateDate`), KDV ve brüt tutarın EUR karşılığı saklanır (`taxCentsEur`, `grossCentsEur`).
+- Kur kaynağı: ECB günlük referans (worker `fx` kuyruğu, yalnızca yabancı para siparişi olan tenant'lar için) veya elle kur (OWNER/ADMIN, denetim kaydı). 7 günden eski kur kullanılmaz → `fx_rate_missing`.
+- Defter EUR tutulur (toplam = brüt EUR); storno EUR tutarları birebir tersler; kısmi iade orijinal kurla.
+- PDF/XML: KDV EUR olarak gösterilir (BT-6 TaxCurrencyCode=EUR, ikinci TaxTotalAmount).
+- Sınırlar: banka eşleştirme, nakit akışı ve marj raporu yalnızca EUR faturalar; yabancı para siparişlerinde avans faturası engelli (`advance_currency`); XML canlı doğrulanmadı.
+
+## E-posta doğrulama + paylaşımlı rate limiter
+- Kayıtta doğrulama e-postası (tek kullanımlık token, DB'de sha256, 48 saat, düğmeyle onay; yeniden gönderim 60 sn aralık + saatte 5). Doğrulanmamış hesap uygulamayı kullanır ama müşteriye e-posta, API anahtarı ve webhook oluşturma kapalıdır (`err.email_unverified`); panelde uyarı bandı. Davet/sıfırlama zaten doğrulanmış sayar.
+- Rate limiter: `allowShared` Redis (`REDIS_URL`, atomik INCR+PEXPIRE) kullanır; Redis yoksa/erişilemezse instance başına bellek sayacına düşer (sınır korunur). Giriş, kayıt, sıfırlama, API, MCP ve agent uçları buna geçti.
+- Sınırlar: canlı Redis/SMTP denenmedi; mevcut (önceden kayıtlı) kullanıcılar doğrulanmamış görünür ve bandı görür.
+
+## Kargo: GLS + DPD
+- GLS ShipIT REST (`/rs/shipments`, Basic auth, PDF etiket) ve DPD Shipper WS (SOAP: LoginService → ShipmentService storeOrders, ağırlık dekagram). Kimlik bilgileri şifreli; GLS endpoint'i yalnızca https + `gls-group.eu` (SSRF), DPD ana makineleri sabit.
+- Sınırlar: AB dışı (gümrük) gönderiler reddedilir; alan adları/ürün kodları **sandbox'ta doğrulanmadı** (DPD/GLS müşteri sorumlusundan test hesabı gerekir); Hermes yok.
+
+## Pazar yerleri: Kaufland, OTTO, Etsy
+- Sipariş çekme (10 dk) + kargo bildirimi. Kaufland (HMAC imzalı Seller API v2, birim→sipariş gruplama), OTTO Market (OAuth password grant, v4 orders, v1 shipments), Etsy v3 (receipts, tracking; refresh token **rotasyonu** şifreli saklanır).
+- Sınırlar: stok yazma yok (no-op); Etsy KDV oranı vermez → firma varsayılanı (19/7/0 %); Etsy OAuth token'ı dışarıda üretilmeli; hiçbiri canlı hesapla doğrulanmadı. Etsy'de eşzamanlı yenileme yarışı mümkün (tek worker concurrency=1 ile hafifletildi).
+
+## Passkey (WebAuthn) ve OIDC SSO
+- Passkey: kullanıcı doğrulamalı (UV) + keşfedilebilir kimlik, kullanıcı adsız giriş, hesap başına 10, tek kullanımlık 5 dk challenge, rpID/origin `APP_URL`'ye bağlı; passkey ile giriş MFA'yı karşılar (firma `requireMfa` ise de). Kriptografik doğrulama `@simplewebauthn/server` kütüphanesindedir; testlerde kütüphane taklit edildi, gerçek tarayıcı/cihazla denenmedi.
+- SSO (OIDC, firma başına): kod akışı + PKCE S256 + state + nonce; ID token imza/iss/aud/exp/nonce/`email_verified` doğrulanır; IdP uçları SSRF korumalı. Hesap eşleme: (firma, issuer, sub) → o firmanın mevcut üyesi → (JIT açıksa) yeni MEMBER. Üyeliği olmayan mevcut hesap devralınmaz. **SSO oturumu yalnızca o firmaya bağlıdır** (başka firmaya geçemez).
+- Sınırlar: alan adı DNS ile doğrulanmaz (ilk gelen alır); SCIM/SAML yok; IdP ile canlı denenmedi; DNS çözümü ile bağlantı ayrı (rebinding artık riski).

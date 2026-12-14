@@ -26,6 +26,9 @@ enum ChannelType {
   WOOCOMMERCE
   EBAY
   SHOPWARE
+  KAUFLAND
+  OTTO
+  ETSY
   MANUAL
 }
 
@@ -231,6 +234,8 @@ model User {
   memberships Membership[]
   sessions    Session[]
   passwordResets PasswordReset[]
+  emailVerifications EmailVerification[]
+  passkeys    Passkey[]
 }
 
 /// Sunucu tarafı oturum; çerezde ham token, DB'de sha256. MFA tamamlanmadan (mfaOk=false) kullanılamaz.
@@ -245,6 +250,7 @@ model Session {
   expiresAt  DateTime
   ip         String?
   userAgent  String?
+  ssoTenantId String? // SSO ile açıldıysa oturum yalnızca bu firmaya bağlıdır (başka firmaya geçemez)
   user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
@@ -260,6 +266,83 @@ model PasswordReset {
   user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
+}
+
+/// E-posta doğrulama bağlantısı: tek kullanımlık, DB'de yalnızca sha256, 48 saat.
+model EmailVerification {
+  id        String    @id @default(cuid())
+  userId    String
+  email     String // istek anındaki adres; sonradan değişmişse token geçersiz
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+/// WebAuthn passkey (kullanıcı doğrulamalı = parola + ikinci faktör yerine geçer).
+model Passkey {
+  id           String    @id @default(cuid())
+  userId       String
+  credentialId String    @unique // base64url
+  publicKey    Bytes
+  counter      Int       @default(0)
+  transports   String[]
+  name         String
+  deviceType   String?
+  backedUp     Boolean   @default(false)
+  createdAt    DateTime  @default(now())
+  lastUsedAt   DateTime?
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+/// Tek kullanımlık WebAuthn meydan okuması (DB'de yalnızca ticket'ın sha256'sı).
+model WebauthnChallenge {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  challenge String
+  userId    String?
+  purpose   String // register | login
+  expiresAt DateTime
+}
+
+/// Firma başına OIDC SSO. Alan adları DNS ile doğrulanmaz (ilk gelen alır) — bkz. docs.
+model SsoConfig {
+  id              String   @id @default(cuid())
+  tenantId        String   @unique
+  issuer          String
+  clientId        String
+  clientSecretEnc Bytes
+  domains         String[]
+  jit             Boolean  @default(false) // bilinmeyen kullanıcıyı MEMBER olarak aç
+  enabled         Boolean  @default(true)
+  createdAt       DateTime @default(now())
+}
+
+model SsoIdentity {
+  id        String   @id @default(cuid())
+  tenantId  String
+  issuer    String
+  subject   String
+  userId    String
+  createdAt DateTime @default(now())
+
+  @@unique([tenantId, issuer, subject])
+  @@index([userId])
+}
+
+/// OIDC akışı durumu: state/nonce/PKCE doğrulayıcısı; tek kullanımlık, 10 dk.
+model SsoState {
+  id           String   @id @default(cuid())
+  tokenHash    String   @unique // state'in sha256'sı
+  tenantId     String
+  nonce        String
+  codeVerifier String
+  expiresAt    DateTime
 }
 
 model Membership {
@@ -550,6 +633,19 @@ model StockMovement {
 // ───────────── Müşteri & Sipariş ─────────────
 
 /// Fiyat grubu (ör. "Händler"): liste fiyatından yüzde indirim + ürün bazında sabit/kademeli (adet) fiyatlar.
+/// Döviz kuru: 1 EUR = rate <currency> (EZB sözleşmesi). Tenant'a ait; kaynak ECB (günlük senkron) veya MANUAL (elle, aynı gün için önceliklidir).
+model FxRate {
+  id       String   @id @default(cuid())
+  tenantId String
+  currency String
+  rate     Float
+  validOn  DateTime
+  source   String   @default("ECB")
+
+  @@unique([tenantId, currency, validOn])
+  @@index([tenantId, currency, validOn])
+}
+
 model PriceGroup {
   id         String   @id @default(cuid())
   tenantId   String
@@ -733,6 +829,10 @@ model Invoice {
   dueDate        DateTime?
   buyerReference String? // XRechnung BT-10 (Leitweg-ID veya sipariş no)
   paidCents      Int            @default(0) // kanalda ön ödeme
+  fxRate         Float? // yabancı para: 1 EUR = fxRate <currency> (kesim anında sabitlenir)
+  fxRateDate     DateTime?
+  taxCentsEur    Int? // yabancı para: EUR KDV tutarı (BT-111), defter EUR tutulur
+  grossCentsEur  Int?
   isAdvance      Boolean        @default(false) // Anzahlungsrechnung (avans faturası); Schlussrechnung bunu düşer
   reason         String? // Storno nedeni
   createdAt     DateTime       @default(now())
